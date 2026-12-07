@@ -2,156 +2,113 @@ package cmd
 
 import (
 	"fmt"
-	"iec104sniffer/internal/modbus"
-	"log"
+	"io"
 	"strings"
-	"sync"
+	"time"
 
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
-	"github.com/google/gopacket/pcap"
 	"github.com/spf13/cobra"
+
+	"iec104sniffer/internal/capture"
+	"iec104sniffer/internal/filter"
+	"iec104sniffer/internal/modbus"
+	"iec104sniffer/internal/process"
 )
 
 var (
-	modbusIp     string
-	modbusPorts  string
-	modbusTarget string
-	modbusRaw    bool
+	mbCapture  captureFlags
+	mbUnits    string
+	mbFuncs    string
+	mbAddrs    string
+	mbFloat32  string
+	mbInt32    string
+	mbMaxItems int
+	mbTimeout  time.Duration
+	mbRTU      bool
 )
 
 var modbusCmd = &cobra.Command{
 	Use:   "modbus",
 	Short: "Sniffer para protocolo Modbus TCP",
-	Run: func(cmd *cobra.Command, args []string) {
-		if modbusIp == "" {
-			log.Fatal("Debe especificar la dirección IP de la interfaz con --ip")
-		}
+	Long: `Captura y decodifica Modbus/TCP: todos los códigos de función públicos
+(01-08, 11, 12, 15-17, 20-24, 43/14) sobre TCP, UDP (--udp) o RTU encapsulado
+(--rtu), excepciones, emparejado petición/respuesta
+con tiempo de respuesta, detección de peticiones sin respuesta y validación
+de cantidades y byte counts según la especificación.
 
-		iface, err := findInterfaceByIP(modbusIp)
+Órdenes de bytes para --float32/--int32 (A = primer byte en la trama):
+  abcd  big-endian           cdab  palabras intercambiadas (word swap)
+  badc  bytes intercambiados dcba  little-endian
+  none  no mostrar`,
+	Example: `  Sniffer sniff modbus --ip 192.168.1.10
+  Sniffer sniff modbus -i eth0 --unit 1 --func 3,16 --addr 100-120 --float32 abcd
+  Sniffer sniff modbus -r planta.pcap --compact --int32 cdab
+  Sniffer sniff modbus -i eth0 --rtu --port 4001          # pasarela RTU sobre TCP
+  Sniffer sniff modbus -i eth0 --udp                       # Modbus/UDP`,
+	Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		units, err := filter.Parse(mbUnits, 255)
 		if err != nil {
-			log.Fatalf("Error al buscar interfaz: %v", err)
+			return fmt.Errorf("--unit: %w", err)
 		}
-		fmt.Printf("✅ Interfaz: %s (IP: %s)\n", iface, modbusIp)
-
-		if modbusPorts == "" {
-			modbusPorts = "502"
+		funcs, err := filter.Parse(mbFuncs, 127)
+		if err != nil {
+			return fmt.Errorf("--func: %w", err)
 		}
-		ports := strings.Split(modbusPorts, ",")
-
-		packetChan := make(chan modbus.PacketToProcess, 200)
-		var wgWorkers sync.WaitGroup
-
-		// Iniciar workers de procesamiento
-		for i := 0; i < 4; i++ {
-			wgWorkers.Add(1)
-			go func() {
-				defer wgWorkers.Done()
-				modbus.ProcessPacketWorker(packetChan)
-			}()
+		addrs, err := filter.Parse(mbAddrs, 65535)
+		if err != nil {
+			return fmt.Errorf("--addr: %w", err)
 		}
-
-		var wgListeners sync.WaitGroup
-		for _, port := range ports {
-			p := strings.TrimSpace(port)
-			if p == "" {
-				continue
-			}
-			wgListeners.Add(1)
-			go listenModbus(iface, modbusIp, p, modbusTarget, modbusRaw, packetChan, &wgListeners)
+		f32, err := parseOrder(mbFloat32)
+		if err != nil {
+			return fmt.Errorf("--float32: %w", err)
 		}
-
-		fmt.Printf("🚀 Escuchando Modbus en puertos: %s", modbusPorts)
-		if modbusTarget != "" {
-			fmt.Printf(" | Filtrando comunicación con: %s", modbusTarget)
+		i32, err := parseOrder(mbInt32)
+		if err != nil {
+			return fmt.Errorf("--int32: %w", err)
 		}
-		fmt.Println("\nPresione Ctrl+C para detener.")
-
-		wgListeners.Wait()
-		close(packetChan)
-		wgWorkers.Wait()
+		cmd.SilenceUsage = true
+		return mbCapture.run(cmd.Context(), func(w io.Writer, st *process.Store) capture.Protocol {
+			return modbus.NewDecoder(modbus.Options{
+				Units:    units,
+				Funcs:    funcs,
+				Addrs:    addrs,
+				Float32:  f32,
+				Int32:    i32,
+				MaxItems: mbMaxItems,
+				Timeout:  mbTimeout,
+				RTU:      mbRTU,
+				UDP:      mbCapture.udp,
+				Compact:  mbCapture.compact,
+				Raw:      mbCapture.raw,
+				Store:    st,
+				Out:      w,
+			})
+		})
 	},
 }
 
-func listenModbus(iface, localIP, port, targetIP string, raw bool, ch chan<- modbus.PacketToProcess, wg *sync.WaitGroup) {
-	defer wg.Done()
-	handle, err := pcap.OpenLive(iface, 1600, true, pcap.BlockForever)
-	if err != nil {
-		log.Printf("Error pcap puerto %s: %v", port, err)
-		return
+func parseOrder(s string) (string, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "none" || s == "off" {
+		s = ""
 	}
-	defer handle.Close()
-
-	bpfFilter := fmt.Sprintf("tcp port %s", port)
-	if targetIP != "" {
-		bpfFilter = fmt.Sprintf("tcp port %s and host %s", port, targetIP)
+	if !modbus.ValidOrder(s) {
+		return "", fmt.Errorf("orden de bytes no válido %q (abcd, cdab, badc, dcba o none)", s)
 	}
-
-	if err := handle.SetBPFFilter(bpfFilter); err != nil {
-		log.Printf("Error aplicando filtro BPF '%s': %v", bpfFilter, err)
-		return
-	}
-
-	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
-	for packet := range packetSource.Packets() {
-		ipLayer := packet.Layer(layers.LayerTypeIPv4)
-		tcpLayer := packet.Layer(layers.LayerTypeTCP)
-
-		if ipLayer != nil && tcpLayer != nil {
-			ip, _ := ipLayer.(*layers.IPv4)
-			tcp, _ := tcpLayer.(*layers.TCP)
-
-			var tcpFlags []string
-			if tcp.SYN {
-				tcpFlags = append(tcpFlags, "SYN")
-			}
-			if tcp.FIN {
-				tcpFlags = append(tcpFlags, "FIN")
-			}
-			if tcp.RST {
-				tcpFlags = append(tcpFlags, "RST")
-			}
-			if tcp.ACK && !tcp.SYN && !tcp.FIN && !tcp.RST {
-				if len(tcp.Payload) == 0 {
-					tcpFlags = append(tcpFlags, "ACK")
-				}
-			}
-
-			tcpInfo := strings.Join(tcpFlags, ", ")
-
-			hasPayload := len(tcp.Payload) > 0
-			isInterestingControl := len(tcpFlags) > 0
-			if tcpInfo == "ACK" && targetIP == "" {
-				isInterestingControl = false
-			}
-
-			if hasPayload || isInterestingControl {
-				payloadCopy := make([]byte, len(tcp.Payload))
-				copy(payloadCopy, tcp.Payload)
-
-				ch <- modbus.PacketToProcess{
-					Payload:         payloadCopy,
-					LocalIP:         localIP,
-					SourceIP:        ip.SrcIP.String(),
-					SourcePort:      tcp.SrcPort.String(),
-					DestinationIP:   ip.DstIP.String(),
-					DestinationPort: tcp.DstPort.String(),
-					RawOutput:       raw,
-					TCPInfo:         tcpInfo,
-				}
-			}
-		}
-	}
+	return s, nil
 }
 
 func init() {
 	sniffCmd.AddCommand(modbusCmd)
-	modbusCmd.Flags().StringVar(&modbusIp, "ip", "", "IP de la interfaz local")
-	modbusCmd.Flags().StringVar(&modbusPorts, "port", "502", "Puertos TCP separados por coma")
-	modbusCmd.Flags().StringVar(&modbusTarget, "target", "", "IP del equipo remoto para filtrar tráfico específico")
-	modbusCmd.Flags().BoolVar(&modbusRaw, "raw", false, "Ver Hexadecimal crudo")
-
-	if err := modbusCmd.MarkFlagRequired("ip"); err != nil {
-		log.Fatalf("Failed to mark 'ip' flag as required: %v", err)
-	}
+	mbCapture.register(modbusCmd, modbus.DefaultPort)
+	f := modbusCmd.Flags()
+	f.BoolVar(&mbCapture.udp, "udp", false, "Modbus sobre UDP en lugar de TCP")
+	f.BoolVar(&mbRTU, "rtu", false, "Modbus RTU encapsulado (sin MBAP, con CRC), típico de pasarelas serie-Ethernet")
+	f.StringVar(&mbUnits, "unit", "", "Unit ID(s) a mostrar, p.ej. 1,2 o 1-10")
+	f.StringVar(&mbFuncs, "func", "", "Código(s) de función a mostrar, p.ej. 3,16")
+	f.StringVar(&mbAddrs, "addr", "", "Mostrar solo transacciones que toquen estas direcciones, p.ej. 100-120,400")
+	f.StringVar(&mbFloat32, "float32", "cdab", "Interpretar pares de registros como float32 con este orden de bytes")
+	f.StringVar(&mbInt32, "int32", "none", "Interpretar pares de registros como int32/uint32 con este orden de bytes")
+	f.IntVar(&mbMaxItems, "max-items", 0, "Máximo de registros/bits listados por trama (0 = todos)")
+	f.DurationVar(&mbTimeout, "timeout", 5*time.Second, "Tiempo máximo de espera de respuesta antes de avisar")
 }

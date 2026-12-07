@@ -1,0 +1,31 @@
+# Sample signal map for the captures written by 'make demo' (sample data, not a real plant).
+# Replace it with your own point list: the IEC 104 point list from the RTU/SCADA
+# configuration and the Modbus register map of each device.
+#
+# protocol  iec104 | modbus
+# device    IP of the RTU/PLC holding the point (empty = any device)
+# station   IEC 104 common address (CA) or Modbus unit ID (empty or * = any)
+# space     Modbus only: co (coils), di (discrete inputs), hr (holding), ir (input registers)
+# address   IEC 104 IOA, or Modbus address as sent on the wire (0-based)
+# scale/offset  engineering value = raw * scale + offset
+# datatype  Modbus registers: u16 (default), i16, u32, i32, f32 (32-bit types use address and address+1)
+# order     byte order of 32-bit types: abcd (default), cdab (word swap), badc, dcba
+protocol,device,station,space,address,name,unit,scale,offset,datatype,order
+iec104,,1,,1001,Busbar 1 voltage,kV,1,0,,
+iec104,,1,,1002,Busbar 1 frequency deviation,Hz,1,0,,
+iec104,,1,,2000,Breaker Q1 closed,,,,,
+iec104,,1,,2001,Breaker Q2 closed,,,,,
+iec104,,1,,2002,Earthing switch Q8 closed,,,,,
+iec104,,1,,3000,Disconnector Q9 position,,,,,
+iec104,,1,,5000,Breaker Q5 command,,,,,
+iec104,,1,,4000,Transformer T1 load,%,100,0,,
+iec104,,1,,10000,Feeder 1 active energy,kWh,1,0,,
+iec104,,7,,4660,Pump station pressure,bar,0.01,0,,
+modbus,,1,hr,100,Tank 1 level,m,1,0,f32,cdab
+modbus,,1,hr,102,Tank 1 temperature,degC,1,0,f32,cdab
+modbus,,1,ir,0,Pump 1 speed,rpm,1,0,,
+modbus,192.168.1.60,1,ir,0,Remote I/O analog input 1,mA,0.01,0,,
+modbus,,1,co,10,Pump 1 run,,,,,
+modbus,,1,co,11,Pump 1 fault,,,,,
+modbus,,17,hr,107,Gateway flow,m3/h,0.1,0,,
+modbus,,17,co,172,Gateway valve open,,,,,

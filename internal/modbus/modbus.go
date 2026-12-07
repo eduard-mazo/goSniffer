@@ -1,303 +1,433 @@
+// Package modbus decodifica Modbus/TCP (MBAP + PDU) según Modbus Application
+// Protocol Specification v1.1b3 y Modbus Messaging on TCP/IP v1.0b.
 package modbus
 
 import (
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
-	"math"
-	"strings"
-	"sync"
+	"io"
+	"os"
+	"sort"
+	"strconv"
 	"time"
+
+	"iec104sniffer/internal/capture"
+	"iec104sniffer/internal/filter"
+	"iec104sniffer/internal/process"
+	"iec104sniffer/internal/textout"
 )
 
-type PacketToProcess struct {
-	Payload         []byte
-	LocalIP         string
-	SourceIP        string
-	SourcePort      string
-	DestinationIP   string
-	DestinationPort string
-	RawOutput       bool
-	TCPInfo         string
+// Options configura el decodificador.
+type Options struct {
+	Units    filter.Ranges // Unit ID
+	Funcs    filter.Ranges // código de función (sin bit de excepción)
+	Addrs    filter.Ranges // direcciones de datos tocadas por la transacción
+	Float32  string        // orden de bytes para float32 ("" = no mostrar)
+	Int32    string        // orden de bytes para int32/uint32 ("" = no mostrar)
+	MaxItems int           // máximo de registros/bits listados (0 = todos)
+	Timeout  time.Duration // tiempo máximo de espera de respuesta
+	RTU      bool          // Modbus RTU encapsulado en TCP/UDP (sin MBAP, con CRC)
+	// Store recibe todos los valores leídos y escritos (sin aplicar los
+	// filtros de visualización) y aporta el mapa de señales. nil = no se usa.
+	Store   *process.Store
+	UDP     bool // transporte UDP (solo afecta a las etiquetas)
+	Compact bool
+	Raw     bool
+	Out     io.Writer
 }
 
-const (
-	FuncReadCoils            = 1
-	FuncReadInputStatus      = 2
-	FuncReadHoldingRegisters = 3
-	FuncReadInputRegisters   = 4
-	FuncWriteSingleCoil      = 5
-	FuncWriteSingleRegister  = 6
-	FuncWriteMultipleCoils   = 15
-	FuncWriteMultipleRegs    = 16
-)
-
-var funcCodeMap = map[byte]string{
-	1:  "Read Coils",
-	2:  "Read Input Status",
-	3:  "Read Holding Registers",
-	4:  "Read Input Registers",
-	5:  "Write Single Coil",
-	6:  "Write Single Register",
-	15: "Write Multiple Coils",
-	16: "Write Multiple Registers",
+// ADU es una trama Modbus (MBAP o RTU).
+type ADU struct {
+	TransID, ProtoID, Length uint16
+	Unit, Func               byte
+	Data                     []byte // PDU sin el código de función
+	Raw                      []byte
+	RTU                      bool   // trama RTU (sin MBAP)
+	CRC                      uint16 // CRC recibido (solo RTU)
+	CRCOK                    bool
 }
 
-var exceptionMap = map[byte]string{
-	1: "Illegal Function",
-	2: "Illegal Data Address",
-	3: "Illegal Data Value",
-	4: "Slave Device Failure",
-	5: "Acknowledge",
-	6: "Slave Device Busy",
+// Frame implementa tcpstream.Framer para Modbus/TCP usando la cabecera MBAP.
+func Frame(buf []byte) (n, skip int) {
+	if len(buf) < 6 {
+		if len(buf) >= 4 && binary.BigEndian.Uint16(buf[2:4]) != 0 {
+			return 0, 1
+		}
+		return 0, 0
+	}
+	if binary.BigEndian.Uint16(buf[2:4]) != 0 {
+		return 0, 1
+	}
+	l := int(binary.BigEndian.Uint16(buf[4:6]))
+	if l < 2 || l > 254 { // unit id + PDU (máx. 253)
+		return 0, 1
+	}
+	if len(buf) < 8 {
+		return 0, 0
+	}
+	if fc := buf[7]; fc == 0 || fc == 0x80 {
+		return 0, 1
+	}
+	if len(buf) < 6+l {
+		return 0, 0
+	}
+	return 6 + l, 0
 }
 
-var requestCache sync.Map
+// ParseADU decodifica la cabecera MBAP de una trama completa.
+func ParseADU(b []byte) (*ADU, error) {
+	if len(b) < 8 {
+		return nil, fmt.Errorf("ADU too short (%d bytes)", len(b))
+	}
+	return &ADU{
+		TransID: binary.BigEndian.Uint16(b[0:2]),
+		ProtoID: binary.BigEndian.Uint16(b[2:4]),
+		Length:  binary.BigEndian.Uint16(b[4:6]),
+		Unit:    b[6],
+		Func:    b[7],
+		Data:    b[8:],
+		Raw:     b,
+	}, nil
+}
 
-func ProcessPacketWorker(ch <-chan PacketToProcess) {
-	for p := range ch {
-		// Determinar Dirección
-		direction := "RX"
-		if p.SourceIP == p.LocalIP {
-			direction = "TX"
-		}
+type pkey struct {
+	conn capture.ConnKey
+	tid  uint16
+}
 
-		timestamp := time.Now().Format("2006-01-02 15:04:05.000")
+type funcStats struct{ req, resp, exc uint64 }
 
-		// Construcción del Buffer de Salida
-		var sb strings.Builder
-		sb.WriteString("------------------------------------------------------------\n")
-		sb.WriteString(fmt.Sprintf("Timestamp:    %s\n", timestamp))
-		sb.WriteString(fmt.Sprintf("Direction:    %s\n", direction))
+type stats struct {
+	requests, responses, exceptions uint64
+	unmatched, noResponse, reused   uint64
+	malformed, shown                uint64
+	rttN                            uint64
+	rttSum, rttMin, rttMax          time.Duration
+	funcs                           map[byte]*funcStats
+	excCodes                        map[byte]uint64
+}
 
-		protocol := "ModbusTCP"
-		if len(p.Payload) == 0 && p.TCPInfo != "" {
-			protocol = "TCP" // Solo control TCP
-		}
-		sb.WriteString(fmt.Sprintf("Protocol:     %s\n", protocol))
-		sb.WriteString(fmt.Sprintf("Source:       %s:%s\n", p.SourceIP, p.SourcePort))
-		sb.WriteString(fmt.Sprintf("Destination:  %s:%s\n", p.DestinationIP, p.DestinationPort))
+// Decoder implementa capture.Protocol para Modbus/TCP.
+type Decoder struct {
+	opt     Options
+	pending map[pkey]*Request
+	st      stats
+}
 
-		if p.TCPInfo != "" {
-			// Si hay eventos TCP, los mostramos en la cabecera
-			sb.WriteString(fmt.Sprintf("TCP Flags:    %s\n", p.TCPInfo))
-		}
-		sb.WriteString("------------------------------------------------------------\n")
-
-		// Si es un paquete Modbus (tiene payload suficiente)
-		if len(p.Payload) >= 7 {
-			mbap, pduBytes, err := parseMBAP(p.Payload, &sb)
-			if err == nil {
-				parsePDU(mbap, pduBytes, &sb)
-			}
-
-			// Sección RAW al final
-			sb.WriteString("------------------------------------------------------------\n")
-			sb.WriteString("RAW:\n")
-			sb.WriteString(hexDumpFlat(p.Payload))
-			sb.WriteString("\n------------------------------------------------------------\n")
-			sb.WriteString("============================================================\n")
-		} else if p.TCPInfo != "" {
-			// Si es solo TCP event (ACK, RST), cerramos la caja visualmente
-			sb.WriteString("(No Data Payload)\n")
-			sb.WriteString("------------------------------------------------------------\n")
-			sb.WriteString("============================================================\n")
-		}
-
-		fmt.Print(sb.String())
+// NewDecoder crea un decodificador Modbus/TCP.
+func NewDecoder(o Options) *Decoder {
+	if o.Out == nil {
+		o.Out = os.Stdout
+	}
+	if o.Timeout <= 0 {
+		o.Timeout = 5 * time.Second
+	}
+	return &Decoder{
+		opt:     o,
+		pending: make(map[pkey]*Request),
+		st:      stats{funcs: map[byte]*funcStats{}, excCodes: map[byte]uint64{}},
 	}
 }
 
-// Estructura interna para pasar datos del MBAP
-type mbapHeader struct {
-	TransID  uint16
-	ProtoID  uint16
-	Length   uint16
-	UnitID   byte
-	FuncCode byte
+// Name implementa capture.Protocol.
+func (d *Decoder) Name() string {
+	if d.opt.RTU {
+		return "ModbusRTU"
+	}
+	return "Modbus"
 }
 
-func parseMBAP(data []byte, sb *strings.Builder) (mbapHeader, []byte, error) {
-	if len(data) < 7 {
-		return mbapHeader{}, nil, fmt.Errorf("short packet")
+// Frame implementa capture.Protocol.
+func (d *Decoder) Frame(buf []byte) (int, int) {
+	if d.opt.RTU {
+		return RTUFrame(buf)
 	}
-
-	h := mbapHeader{
-		TransID: binary.BigEndian.Uint16(data[0:2]),
-		ProtoID: binary.BigEndian.Uint16(data[2:4]),
-		Length:  binary.BigEndian.Uint16(data[4:6]),
-		UnitID:  data[6],
-	}
-
-	// Protocol ID 0 = Modbus TCP
-	if h.ProtoID != 0 {
-		return h, nil, fmt.Errorf("invalid proto id")
-	}
-
-	pdu := data[7:]
-	if len(pdu) == 0 {
-		return h, nil, fmt.Errorf("empty pdu")
-	}
-	h.FuncCode = pdu[0]
-
-	sb.WriteString("MBAP Header\n")
-	sb.WriteString(fmt.Sprintf("   Transaction ID: 0x%04X\n", h.TransID))
-	sb.WriteString(fmt.Sprintf("   Protocol ID:    0x%04X\n", h.ProtoID))
-	sb.WriteString(fmt.Sprintf("   Length:         %d\n", h.Length))
-	sb.WriteString(fmt.Sprintf("   Unit ID:        %d\n", h.UnitID))
-
-	return h, pdu, nil
+	return Frame(buf)
 }
 
-func parsePDU(h mbapHeader, data []byte, sb *strings.Builder) {
-	funcCode := h.FuncCode
-	isError := false
-	funcName := "Unknown"
-
-	if funcCode > 0x80 {
-		isError = true
-		baseFunc := funcCode - 0x80
-		if name, ok := funcCodeMap[baseFunc]; ok {
-			funcName = fmt.Sprintf("Error response to %s", name)
-		} else {
-			funcName = "Error Response"
-		}
-	} else {
-		if name, ok := funcCodeMap[funcCode]; ok {
-			funcName = name
+// ResetConn descarta las transacciones pendientes de la conexión.
+func (d *Decoder) ResetConn(c capture.ConnKey, _ bool) {
+	for k := range d.pending {
+		if k.conn == c {
+			delete(d.pending, k)
 		}
 	}
+}
 
-	sb.WriteString("PDU\n")
-	sb.WriteString(fmt.Sprintf("   Function:             %02d – %s\n", funcCode, funcName))
-
-	if isError {
-		if len(data) >= 2 {
-			exCode := data[1]
-			exDesc := exceptionMap[exCode]
-			if exDesc == "" {
-				exDesc = "Unknown"
-			}
-			sb.WriteString(fmt.Sprintf("   Exception Code:       0x%02X (%s)\n", exCode, exDesc))
+// Tick informa de las peticiones que superaron el tiempo de espera.
+func (d *Decoder) Tick(now time.Time) {
+	for k, r := range d.pending {
+		if now.Sub(r.Time) <= d.opt.Timeout {
+			continue
 		}
+		delete(d.pending, k)
+		d.st.noResponse++
+		if !d.matchFilters(r.Unit, r.Func, r) {
+			continue
+		}
+		tid := fmt.Sprintf("TID=0x%04X ", k.tid)
+		if d.opt.RTU {
+			tid = ""
+		}
+		textout.Event(d.opt.Out, now, r.Num, d.Name(), r.Src.String(), r.Dst.String(),
+			fmt.Sprintf("⚠ no response after %s to request #%d (%sunit=%d FC%02d %s)",
+				d.opt.Timeout, r.Num, tid, r.Unit, r.Func, FuncName(r.Func)))
+	}
+}
+
+func (d *Decoder) fstats(fc byte) *funcStats {
+	fc &= 0x7F
+	s := d.st.funcs[fc]
+	if s == nil {
+		s = &funcStats{}
+		d.st.funcs[fc] = s
+	}
+	return s
+}
+
+// isResponse decide el sentido: por código de excepción, por puerto del
+// servidor o, si no se puede, por la existencia de una petición pendiente
+// enviada desde el otro extremo con el mismo Transaction ID.
+func (d *Decoder) isResponse(m *capture.Meta, a *ADU, k pkey) bool {
+	if a.Func&0x80 != 0 {
+		return true
+	}
+	switch m.Role {
+	case capture.RoleToServer:
+		return false
+	case capture.RoleToClient:
+		return true
+	}
+	if r := d.pending[k]; r != nil && r.Src != m.Src {
+		return true
+	}
+	return false
+}
+
+// HandleFrame implementa capture.Protocol.
+func (d *Decoder) HandleFrame(m *capture.Meta, frame []byte) {
+	parse := ParseADU
+	if d.opt.RTU {
+		// RTU es estrictamente petición/respuesta: una transacción por conexión.
+		parse = ParseRTU
+	}
+	a, err := parse(frame)
+	if err != nil {
+		d.st.malformed++
+		textout.Event(d.opt.Out, m.Time, m.Num, d.Name(), m.Src.String(), m.Dst.String(), "⚠ "+err.Error())
 		return
 	}
+	k := pkey{m.Conn, a.TransID}
+	resp := d.isResponse(m, a, k)
 
-	if len(data) < 2 {
-		return
-	}
-	payload := data[1:]
-
-	switch funcCode {
-	// --- LECTURAS (01, 02, 03, 04) ---
-	case FuncReadCoils, FuncReadInputStatus, FuncReadHoldingRegisters, FuncReadInputRegisters:
-		// REQUEST
-		if len(payload) == 4 {
-			addr := binary.BigEndian.Uint16(payload[0:2])
-			qty := binary.BigEndian.Uint16(payload[2:4])
-
-			requestCache.Store(h.TransID, addr)
-
-			sb.WriteString(fmt.Sprintf("   Data Address:         %d (0x%04X)\n", addr, addr))
-			sb.WriteString(fmt.Sprintf("   Register Count:       %d\n", qty))
-
-		} else if len(payload) > 1 {
-			// RESPONSE
-			byteCount := int(payload[0])
-			dataBytes := payload[1:]
-			sb.WriteString(fmt.Sprintf("   Byte Count:           %d\n", byteCount))
-
-			var startAddr uint16 = 0
-			var hasAddr = false
-			if val, ok := requestCache.Load(h.TransID); ok {
-				startAddr = val.(uint16)
-				hasAddr = true
-				// requestCache.Delete(h.TransID)
-			}
-
-			// Decodificación de Registros (Float/Int)
-			if funcCode == FuncReadHoldingRegisters || funcCode == FuncReadInputRegisters {
-				sb.WriteString("   Data (Registers):\n")
-				// Raw Integers
-				for i := 0; i < len(dataBytes)-1; i += 2 {
-					if i >= 16 { // Limitar vista si es muy largo
-						sb.WriteString("      ... (more raw data hidden) ...\n")
-						break
-					}
-					val := binary.BigEndian.Uint16(dataBytes[i : i+2])
-					label := fmt.Sprintf("[%d]", i/2)
-					if hasAddr {
-						label = fmt.Sprintf("[%d]", startAddr+uint16(i/2))
-					}
-					sb.WriteString(fmt.Sprintf("      Reg%s: %d (0x%04X)\n", label, val, val))
-				}
-
-				// Interpretation Float
-				if len(dataBytes) >= 4 {
-					sb.WriteString("   Interpretation (Float32 Little-Endian/Word-Swap):\n")
-					regIdx := 0
-					for i := 0; i <= len(dataBytes)-4; i += 4 {
-						b0, b1, b2, b3 := dataBytes[i], dataBytes[i+1], dataBytes[i+2], dataBytes[i+3]
-						bits := (uint32(b2) << 24) | (uint32(b3) << 16) | (uint32(b0) << 8) | uint32(b1)
-						floatVal := math.Float32frombits(bits)
-
-						label := fmt.Sprintf("[%d-%d]", regIdx, regIdx+1)
-						if hasAddr {
-							label = fmt.Sprintf("[%d]", startAddr+uint16(regIdx))
-						}
-						sb.WriteString(fmt.Sprintf("      Addr%s: %.6f\n", label, floatVal))
-						regIdx += 2
-					}
-				}
+	var (
+		p     pdu
+		req   *Request
+		trans []textout.Row
+	)
+	if !resp {
+		var r Request
+		p, r = decodeRequest(a.Func, a.Data, &d.opt)
+		r.Unit, r.Time, r.Num, r.Src, r.Dst = a.Unit, m.Time, m.Num, m.Src, m.Dst
+		if old := d.pending[k]; old != nil {
+			d.st.reused++
+			if a.RTU {
+				p.warn("new request while request #%d is still unanswered", old.Num)
 			} else {
-				// Decodificación de Bits
-				sb.WriteString("   Data (Bits):\n")
-				bitCount := 0
-				for _, b := range dataBytes {
-					for bitIdx := 0; bitIdx < 8; bitIdx++ {
-						val := (b >> bitIdx) & 0x01
-						label := fmt.Sprintf("+%02d", bitCount)
-						if hasAddr {
-							label = fmt.Sprintf("%d", startAddr+uint16(bitCount))
-						}
-						sb.WriteString(fmt.Sprintf("      Bit [%s]: %d\n", label, val))
-						bitCount++
-					}
-				}
+				p.warn("transaction ID 0x%04X reused while request #%d is still unanswered", a.TransID, old.Num)
 			}
 		}
-
-	// --- ESCRITURAS ---
-	case FuncWriteSingleCoil, FuncWriteSingleRegister:
-		if len(payload) == 4 {
-			addr := binary.BigEndian.Uint16(payload[0:2])
-			val := binary.BigEndian.Uint16(payload[2:4])
-			sb.WriteString(fmt.Sprintf("   Write Address:        %d (0x%04X)\n", addr, addr))
-			sb.WriteString(fmt.Sprintf("   Write Value:          %d (0x%04X)\n", val, val))
+		d.pending[k] = &r
+		req = &r
+		d.st.requests++
+		d.fstats(a.Func).req++
+	} else {
+		req = d.pending[k]
+		if req != nil {
+			delete(d.pending, k)
+			rtt := m.Time.Sub(req.Time)
+			d.addRTT(rtt)
+			trans = append(trans,
+				textout.Row{Key: "Request In", Value: fmt.Sprintf("frame #%d", req.Num)},
+				textout.Row{Key: "Response Time", Value: fmtDur(rtt)})
+			if req.Unit != a.Unit {
+				p.warn("unit ID %d does not match request unit ID %d", a.Unit, req.Unit)
+			}
+			if req.Func != a.Func&0x7F {
+				p.warn("function code %d does not match request function code %d", a.Func&0x7F, req.Func)
+			}
+		} else {
+			d.st.unmatched++
 		}
-	case FuncWriteMultipleCoils, FuncWriteMultipleRegs:
-		if len(payload) >= 5 { // Request
-			addr := binary.BigEndian.Uint16(payload[0:2])
-			qty := binary.BigEndian.Uint16(payload[2:4])
-			bytes := payload[4]
-			sb.WriteString(fmt.Sprintf("   Write Address:        %d (0x%04X)\n", addr, addr))
-			sb.WriteString(fmt.Sprintf("   Quantity:             %d\n", qty))
-			sb.WriteString(fmt.Sprintf("   Byte Count:           %d\n", bytes))
-		} else if len(payload) == 4 { // Response
-			addr := binary.BigEndian.Uint16(payload[0:2])
-			qty := binary.BigEndian.Uint16(payload[2:4])
-			sb.WriteString(fmt.Sprintf("   Write Address:        %d (0x%04X)\n", addr, addr))
-			sb.WriteString(fmt.Sprintf("   Quantity:             %d\n", qty))
+		dec := decodeResponse(a.Func, a.Data, req, &d.opt)
+		dec.warns = append(p.warns, dec.warns...)
+		p = dec
+		if req == nil {
+			p.warns = append(p.warns, "no matching request seen (capture started mid-transaction or request lost)")
+		}
+		d.st.responses++
+		if a.Func&0x80 != 0 {
+			d.st.exceptions++
+			d.fstats(a.Func).exc++
+			if len(a.Data) > 0 {
+				d.st.excCodes[a.Data[0]]++
+			}
+		} else {
+			d.fstats(a.Func).resp++
 		}
 	}
+	vals, named := d.values(m, a, resp, req)
+	d.opt.Store.Annotate(vals)
+	d.opt.Store.Record(vals)
+	p.data = append(p.data, named...)
+
+	if !a.RTU && a.Length != uint16(len(frame)-6) {
+		p.warn("MBAP length %d does not match frame", a.Length)
+	}
+	if a.RTU && !a.CRCOK {
+		p.warn("CRC mismatch: received 0x%04X, computed 0x%04X", a.CRC, CRC16(frame[:len(frame)-2]))
+	}
+
+	if !d.matchFilters(a.Unit, a.Func&0x7F, req) {
+		return
+	}
+	d.st.shown++
+	d.report(m, a, resp, p, trans).Write(d.opt.Out, d.opt.Compact, d.opt.Raw)
 }
 
-func hexDumpFlat(data []byte) string {
-	hexStr := strings.ToUpper(hex.EncodeToString(data))
-	var sb strings.Builder
-	for i := 0; i < len(hexStr); i += 2 {
-		sb.WriteString(hexStr[i : i+2])
-		sb.WriteString(" ")
+func (d *Decoder) matchFilters(unit, fc byte, req *Request) bool {
+	o := &d.opt
+	if !o.Units.Contains(uint64(unit)) || !o.Funcs.Contains(uint64(fc)) {
+		return false
 	}
-	return sb.String()
+	if o.Addrs.Active() && !req.overlaps(o.Addrs) {
+		return false
+	}
+	return true
+}
+
+func (d *Decoder) addRTT(rtt time.Duration) {
+	s := &d.st
+	if s.rttN == 0 || rtt < s.rttMin {
+		s.rttMin = rtt
+	}
+	if rtt > s.rttMax {
+		s.rttMax = rtt
+	}
+	s.rttSum += rtt
+	s.rttN++
+}
+
+func fmtDur(t time.Duration) string {
+	return strconv.FormatFloat(float64(t.Microseconds())/1000, 'f', 3, 64) + " ms"
+}
+
+func (d *Decoder) report(m *capture.Meta, a *ADU, resp bool, p pdu, trans []textout.Row) *textout.Report {
+	kind := "Request"
+	if resp {
+		kind = "Response"
+		if a.Func&0x80 != 0 {
+			kind = "Exception"
+		}
+	}
+	summary := fmt.Sprintf("%-9s TID=0x%04X Unit=%d | FC%02d %s", kind, a.TransID, a.Unit, a.Func&0x7F, FuncName(a.Func))
+	if a.RTU {
+		summary = fmt.Sprintf("%-9s Unit=%d | FC%02d %s", kind, a.Unit, a.Func&0x7F, FuncName(a.Func))
+	}
+	if p.summary != "" {
+		summary += " | " + p.summary
+	}
+	if len(trans) == 2 {
+		summary += " | RTT " + trans[1].Value
+	}
+
+	fn := fmt.Sprintf("%02d – %s (%s)", a.Func&0x7F, FuncName(a.Func), kind)
+	if a.Func&0x80 != 0 {
+		fn = fmt.Sprintf("%d (0x%02X) – Exception to %s", a.Func, a.Func, FuncName(a.Func))
+	}
+	r := &textout.Report{
+		Num:     m.Num,
+		Time:    m.Time,
+		Proto:   d.Name(),
+		Src:     m.Src.String(),
+		Dst:     m.Dst.String(),
+		Dir:     m.DirLabel(),
+		Summary: summary,
+		Raw:     a.Raw,
+		Sections: []textout.Section{
+			{Title: "MBAP Header", Rows: []textout.Row{
+				{Key: "Transaction ID", Value: fmt.Sprintf("%d (0x%04X)", a.TransID, a.TransID)},
+				{Key: "Protocol ID", Value: fmt.Sprintf("%d", a.ProtoID)},
+				{Key: "Length", Value: strconv.Itoa(int(a.Length))},
+				{Key: "Unit ID", Value: strconv.Itoa(int(a.Unit))},
+			}},
+			{Title: "PDU", Rows: append([]textout.Row{{Key: "Function", Value: fn}}, p.rows...)},
+		},
+		Warnings: p.warns,
+	}
+	if a.RTU {
+		crc := "valid"
+		if !a.CRCOK {
+			crc = "INVALID"
+		}
+		r.Sections[0] = textout.Section{Title: "RTU Frame", Rows: []textout.Row{
+			{Key: "Slave Address", Value: strconv.Itoa(int(a.Unit))},
+			{Key: "CRC", Value: fmt.Sprintf("0x%04X (%s)", a.CRC, crc)},
+		}}
+	}
+	if len(p.data) > 0 {
+		r.Sections = append(r.Sections, textout.Section{Title: "Data", Rows: p.data, Compact: true})
+	}
+	if len(trans) > 0 {
+		r.Sections = append(r.Sections, textout.Section{Title: "Transaction", Rows: trans})
+	}
+	return r
+}
+
+// Summary implementa capture.Protocol.
+func (d *Decoder) Summary(w io.Writer) {
+	s := &d.st
+	transport := "TCP"
+	if d.opt.UDP {
+		transport = "UDP"
+	}
+	if d.opt.RTU {
+		fmt.Fprintf(w, "Modbus RTU over %s summary\n", transport)
+	} else {
+		fmt.Fprintf(w, "Modbus/%s summary\n", transport)
+	}
+	fmt.Fprintf(w, "   %-26s%d\n", "Requests:", s.requests)
+	fmt.Fprintf(w, "   %-26s%d (exceptions: %d)\n", "Responses:", s.responses, s.exceptions)
+	fmt.Fprintf(w, "   %-26s%d\n", "Shown after filters:", s.shown)
+	fmt.Fprintf(w, "   %-26s%d\n", "Unmatched responses:", s.unmatched)
+	fmt.Fprintf(w, "   %-26s%d\n", "Requests timed out:", s.noResponse)
+	fmt.Fprintf(w, "   %-26s%d\n", "Pending at end:", len(d.pending))
+	fmt.Fprintf(w, "   %-26s%d\n", "Transaction ID reuse:", s.reused)
+	if s.rttN > 0 {
+		fmt.Fprintf(w, "   %-26smin %s / avg %s / max %s\n", "Response time:",
+			fmtDur(s.rttMin), fmtDur(s.rttSum/time.Duration(s.rttN)), fmtDur(s.rttMax))
+	}
+	if len(s.funcs) > 0 {
+		fmt.Fprintf(w, "   %-36s %8s %8s %8s\n", "Function", "Req", "Resp", "Exc")
+		fcs := make([]int, 0, len(s.funcs))
+		for fc := range s.funcs {
+			fcs = append(fcs, int(fc))
+		}
+		sort.Ints(fcs)
+		for _, fc := range fcs {
+			f := s.funcs[byte(fc)]
+			fmt.Fprintf(w, "   %-36s %8d %8d %8d\n", fmt.Sprintf("%02d %s", fc, FuncName(byte(fc))), f.req, f.resp, f.exc)
+		}
+	}
+	if len(s.excCodes) > 0 {
+		fmt.Fprintln(w, "   Exception codes:")
+		cs := make([]int, 0, len(s.excCodes))
+		for c := range s.excCodes {
+			cs = append(cs, int(c))
+		}
+		sort.Ints(cs)
+		for _, c := range cs {
+			fmt.Fprintf(w, "      %-36s %8d\n", fmt.Sprintf("%02d %s", c, ExceptionName(byte(c))), s.excCodes[byte(c)])
+		}
+	}
 }

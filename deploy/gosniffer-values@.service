@@ -1,0 +1,31 @@
+# Process value logger, one instance per protocol:
+#   systemctl enable --now gosniffer-values@iec104 gosniffer-values@modbus
+# Writes every value to /var/lib/gosniffer/values/<protocol>-*.jsonl (daily files)
+# and the live point table to /var/lib/gosniffer/points-<protocol>.csv.
+[Unit]
+Description=goSniffer process value logger (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=IFACE=eth1 SIGNALS=/etc/gosniffer/signals.csv VALUES_KEEP=90d EXTRA_ARGS=
+EnvironmentFile=-/etc/default/gosniffer
+EnvironmentFile=-/etc/default/gosniffer-%i
+ExecStart=/usr/local/bin/104Scan sniff %i -i ${IFACE} --quiet --signals ${SIGNALS} \
+    --json /var/lib/gosniffer/values/%i.jsonl --rotate-every 24h --keep ${VALUES_KEEP} \
+    --points-out /var/lib/gosniffer/points-%i.csv --points-every 30s $EXTRA_ARGS
+Restart=always
+RestartSec=5
+
+DynamicUser=yes
+StateDirectory=gosniffer
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

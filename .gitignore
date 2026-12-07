@@ -10,7 +10,10 @@
 
 # Output of the go build command
 /iec104sniffer
-/104Scan # The name of your compiled executable based on your provided run command
+# Compiled executable (go build -o 104Scan .)
+/104Scan
+/demo/
+/data/
 
 # Dependency directories
 /vendor/
@@ -27,3 +30,9 @@
 *.swp
 *~
 .DS_Store
+
+# Interfaz web: se compila con 'make web' (web/ → internal/webui/static);
+# en git solo queda la página que explica cómo incluirla.
+/web/node_modules/
+/internal/webui/static/*
+!/internal/webui/static/fallback.html
