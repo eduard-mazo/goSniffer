@@ -1,184 +1,84 @@
 package cmd
 
 import (
-	"errors"
-	"fmt"
-	"iec104sniffer/internal/iec104"
-	"log"
-	"strconv"
+	"io"
 	"strings"
-	"sync"
 
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
-	"github.com/google/gopacket/pcap"
 	"github.com/spf13/cobra"
+
+	"iec104sniffer/internal/capture"
+	"iec104sniffer/internal/filter"
+	"iec104sniffer/internal/iec104"
+	"iec104sniffer/internal/process"
 )
 
 var (
-	iecIp     string
-	iecPorts  string
-	iecTarget string
-	iecFilter string
-	iecPoints string
-	iecRaw    bool
+	iecCapture captureFlags
+	iecFilter  string
+	iecPoints  string
+	iecCA      string
+	iecK       int
+	iecCOTSize int
+	iecCASize  int
+	iecIOASize int
 )
 
 var iec104Cmd = &cobra.Command{
 	Use:   "iec104",
 	Short: "Captura y decodifica tramas IEC 60870-5-104",
-	Run: func(cmd *cobra.Command, args []string) {
-		if iecIp == "" {
-			log.Fatal("Debe especificar la dirección IP de la interfaz con --ip")
-		}
+	Long: `Captura y decodifica tramas IEC 60870-5-104 (APCI I/S/U y todos los tipos ASDU
+de IEC 60870-5-101/104), con reensamblado TCP, control de secuencia N(S)/N(R)
+y filtros por tipo, punto (IOA) y dirección común (CA).
 
-		iface, err := findInterfaceByIP(iecIp)
+Categorías para --filter: ` + strings.Join(iec104.Categories, ", ") + `
+También se aceptan nombres de tipo (M_ME_NC_1) o IDs numéricos (13).`,
+	Example: `  Sniffer sniff iec104 --ip 192.168.1.10
+  Sniffer sniff iec104 -i eth0 --target 10.0.0.5 --filter analog,digital --points 100-200,305
+  Sniffer sniff iec104 -r captura.pcapng --compact --filter control,link`,
+	Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		types, err := iec104.ParseTypeFilter(iecFilter)
 		if err != nil {
-			log.Fatalf("Error al buscar la interfaz: %v", err)
+			return err
 		}
-		fmt.Printf("✅ Interfaz encontrada: %s para la IP %s\n", iface, iecIp)
-
-		if iecPorts == "" {
-			iecPorts = "2404"
-		}
-		ports := strings.Split(iecPorts, ",")
-
-		pointFilterMap, err := parsePointsString(iecPoints)
+		points, err := filter.Parse(iecPoints, 1<<24-1)
 		if err != nil {
-			log.Fatalf("Error al parsear la lista de puntos: %v", err)
+			return err
 		}
-
-		packetChan := make(chan iec104.PacketToProcess, 200)
-		var wgWorkers sync.WaitGroup
-		const numWorkers = 4
-
-		for i := 0; i < numWorkers; i++ {
-			wgWorkers.Add(1)
-			go func() {
-				defer wgWorkers.Done()
-				iec104.ProcessPacketWorker(packetChan)
-			}()
+		cas, err := filter.Parse(iecCA, 65535)
+		if err != nil {
+			return err
 		}
-
-		var wgListeners sync.WaitGroup
-		for _, port := range ports {
-			p := strings.TrimSpace(port)
-			if p == "" {
-				continue
-			}
-			wgListeners.Add(1)
-			go listenIEC104(iface, iecIp, p, iecTarget, iecFilter, pointFilterMap, iecRaw, packetChan, &wgListeners)
+		params := iec104.Params{COTSize: iecCOTSize, CASize: iecCASize, IOASize: iecIOASize}
+		if err := params.Validate(); err != nil {
+			return err
 		}
-
-		fmt.Printf("🚀 Escuchando IEC104 en puertos: %s", iecPorts)
-		if iecTarget != "" {
-			fmt.Printf(" | Filtrando comunicación con: %s", iecTarget)
-		}
-		fmt.Println("\nPresione Ctrl+C para detener.")
-
-		wgListeners.Wait()
-		close(packetChan)
-		wgWorkers.Wait()
+		cmd.SilenceUsage = true
+		return iecCapture.run(cmd.Context(), func(w io.Writer, st *process.Store) capture.Protocol {
+			return iec104.NewDecoder(iec104.Options{
+				Types:   types,
+				Points:  points,
+				CAs:     cas,
+				K:       iecK,
+				Params:  params,
+				Compact: iecCapture.compact,
+				Raw:     iecCapture.raw,
+				Store:   st,
+				Out:     w,
+			})
+		})
 	},
-}
-
-func listenIEC104(iface, localIP, port, targetIP, filter string, pointMap map[int]struct{}, raw bool, packetChan chan<- iec104.PacketToProcess, wg *sync.WaitGroup) {
-	defer wg.Done()
-
-	handle, err := pcap.OpenLive(iface, 1600, true, pcap.BlockForever)
-	if err != nil {
-		log.Printf("Error al abrir pcap en el puerto %s: %v", port, err)
-		return
-	}
-	defer handle.Close()
-
-	bpfFilter := fmt.Sprintf("tcp port %s", port)
-	if targetIP != "" {
-		bpfFilter = fmt.Sprintf("tcp port %s and host %s", port, targetIP)
-	}
-
-	if err := handle.SetBPFFilter(bpfFilter); err != nil {
-		log.Printf("Error al aplicar filtro BPF '%s': %v", bpfFilter, err)
-		return
-	}
-
-	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
-	for packet := range packetSource.Packets() {
-		ipLayer := packet.Layer(layers.LayerTypeIPv4)
-		if ipLayer == nil {
-			continue
-		}
-		ip, _ := ipLayer.(*layers.IPv4)
-
-		tcpLayer := packet.Layer(layers.LayerTypeTCP)
-		if tcpLayer == nil {
-			continue
-		}
-		tcp, _ := tcpLayer.(*layers.TCP)
-
-		if len(tcp.Payload) > 0 && tcp.Payload[0] == iec104.StartByte {
-			payloadCopy := make([]byte, len(tcp.Payload))
-			copy(payloadCopy, tcp.Payload)
-
-			packetChan <- iec104.PacketToProcess{
-				Payload:       payloadCopy,
-				LocalIP:       localIP,
-				SourceIP:      ip.SrcIP.String(),
-				DestinationIP: ip.DstIP.String(),
-				TypeFilter:    filter,
-				PointFilter:   pointMap,
-				RawOutput:     raw,
-			}
-		}
-	}
-}
-
-func findInterfaceByIP(ip string) (string, error) {
-	devices, err := pcap.FindAllDevs()
-	if err != nil {
-		return "", err
-	}
-	for _, device := range devices {
-		for _, address := range device.Addresses {
-			if address.IP.String() == ip {
-				return device.Name, nil
-			}
-		}
-	}
-	return "", errors.New("ninguna interfaz encontrada con la IP especificada")
-}
-
-func parsePointsString(pointsStr string) (map[int]struct{}, error) {
-	pointMap := make(map[int]struct{})
-	if pointsStr == "" {
-		return pointMap, nil
-	}
-	cleanStr := strings.Trim(pointsStr, "[] \t")
-	if cleanStr == "" {
-		return pointMap, nil
-	}
-	parts := strings.Split(cleanStr, ",")
-	for _, part := range parts {
-		p, err := strconv.Atoi(strings.TrimSpace(part))
-		if err != nil {
-			return nil, fmt.Errorf("valor de punto no válido '%s'", part)
-		}
-		pointMap[p] = struct{}{}
-	}
-	return pointMap, nil
 }
 
 func init() {
 	sniffCmd.AddCommand(iec104Cmd)
-
-	iec104Cmd.Flags().StringVar(&iecIp, "ip", "", "Dirección IP de la interfaz de red a escuchar")
-	iec104Cmd.Flags().StringVar(&iecPorts, "port", "2404", "Puerto o puertos TCP separados por comas")
-	iec104Cmd.Flags().StringVar(&iecTarget, "target", "", "IP del equipo remoto para filtrar tráfico específico")
-	iec104Cmd.Flags().StringVar(&iecFilter, "filter", "", "Filtro por tipo: analog, digital, double, control")
-	iec104Cmd.Flags().StringVar(&iecPoints, "points", "", "Lista de puntos IOA a filtrar ej. [100,101]")
-	iec104Cmd.Flags().BoolVar(&iecRaw, "raw", false, "Mostrar la trama completa en formato hexadecimal")
-
-	if err := iec104Cmd.MarkFlagRequired("ip"); err != nil {
-		log.Fatalf("Failed to mark 'ip' flag as required: %v", err)
-	}
+	iecCapture.register(iec104Cmd, iec104.DefaultPort)
+	f := iec104Cmd.Flags()
+	f.StringVar(&iecFilter, "filter", "", "Filtro por tipo: categorías, nombres (M_ME_NC_1) o IDs, separados por comas")
+	f.StringVar(&iecPoints, "points", "", "Puntos IOA a mostrar, p.ej. [100,101] o 100-200,305")
+	f.StringVar(&iecCA, "ca", "", "Direcciones comunes de ASDU a mostrar, p.ej. 1,2 o 1-10")
+	f.IntVar(&iecK, "k", 12, "Parámetro k: avisar si hay más I-frames sin confirmar (0 = desactivado)")
+	f.IntVar(&iecCOTSize, "cot-size", 2, "Octetos de la causa de transmisión (1 o 2; 104 estándar = 2)")
+	f.IntVar(&iecCASize, "ca-size", 2, "Octetos de la dirección común de ASDU (1 o 2; 104 estándar = 2)")
+	f.IntVar(&iecIOASize, "ioa-size", 3, "Octetos de la dirección de objeto de información (1, 2 o 3; 104 estándar = 3)")
 }

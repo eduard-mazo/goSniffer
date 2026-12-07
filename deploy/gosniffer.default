@@ -1,0 +1,14 @@
+# /etc/default/gosniffer – settings shared by the goSniffer services.
+# Interface connected to the SPAN/mirror port or network TAP.
+IFACE=eth1
+# Recorder (gosniffer-record.service)
+PORTS=2404,502
+ROTATE_SIZE=100MB
+ROTATE_EVERY=1h
+KEEP=14d
+MAX_DISK=50GB
+# Value logger (gosniffer-values@.service)
+SIGNALS=/etc/gosniffer/signals.csv
+VALUES_KEEP=90d
+# Per-protocol extra options go in /etc/default/gosniffer-iec104 or -modbus, e.g.
+#   EXTRA_ARGS=--port 2404,2405 --target 10.1.1.20

@@ -1,0 +1,28 @@
+# Raw capture recorder: rotating pcap files of all IEC 104 and Modbus traffic.
+# Install: see README.md, "Running as a service". Overrides go in /etc/default/gosniffer.
+[Unit]
+Description=goSniffer raw capture recorder (IEC 104 / Modbus)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=IFACE=eth1 PORTS=2404,502 ROTATE_SIZE=100MB ROTATE_EVERY=1h KEEP=14d MAX_DISK=50GB
+EnvironmentFile=-/etc/default/gosniffer
+ExecStart=/usr/local/bin/104Scan record -i ${IFACE} --port ${PORTS} --out /var/lib/gosniffer/pcap \
+    --rotate-size ${ROTATE_SIZE} --rotate-every ${ROTATE_EVERY} --keep ${KEEP} --max-disk ${MAX_DISK} --status 15m
+Restart=always
+RestartSec=5
+
+# Least privilege: an unprivileged dynamic user with only the capture capabilities.
+DynamicUser=yes
+StateDirectory=gosniffer
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
